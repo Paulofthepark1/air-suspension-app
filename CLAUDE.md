@@ -41,5 +41,5 @@ The master copy is in the house repo; change it there first, then here.
    together, never as decoration.
 9. **Short stays short.** A one- or two-sentence answer is plain text with at most one status
    mark, no headings and no ending lines. A check-in that found nothing wrong is one ✅ line.
-10. **Scope:**8. **Scope:** chat replies, check-ins and scheduled-task reports. Commit and PR text keep their
+10. **Scope:** chat replies, check-ins and scheduled-task reports. Commit and PR text keep their
    own style.
