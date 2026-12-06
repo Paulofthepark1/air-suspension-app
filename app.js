@@ -15,6 +15,7 @@ const CHAR_OTA_STATUS_UUID = "beb5483e-36e6-4688-b7f5-ea07361b26a8";
 const CHAR_VERSION_UUID = "beb5483e-36e7-4688-b7f5-ea07361b26a8";
 const CHAR_FW_DATA_UUID = "beb5483e-36e8-4688-b7f5-ea07361b26a8";
 const CHAR_MODE_UUID = "beb5483e-36e9-4688-b7f5-ea07361b26a8";
+const CHAR_SECURITY_UUID = "beb5483e-36ea-4688-b7f5-ea07361b26a8"; // fw >= 2.5.0 pairing state
 
 // Firmware binaries are auto-built from this repo by GitHub Actions and
 // published to the "firmware" branch (raw.githubusercontent serves CORS)
@@ -37,6 +38,8 @@ let fwTransfer = null;        // active transfer's notify router
 let modeCharacteristic = null;
 let modeInfo = null;          // {daily, status, target} — null = mode-less firmware
 let lastWarnedStatus = null;  // for system-notification transitions
+let securityCharacteristic = null; // fw >= 2.5.0
+let securityState = null;     // "SETUP" | "SETUP:CLOSED" | "PAIRING:<n>" | "LOCKED:<n>" | null (older firmware)
 
 // Target state
 let targetLeft = parseInt(localStorage.getItem('targetLeft')) || 0;
@@ -74,6 +77,7 @@ const ui = {
   wifiSsidInput: document.getElementById('wifi-ssid'),
   wifiPassInput: document.getElementById('wifi-pass'),
   btnRescue: document.getElementById('btn-rescue'),
+  btnPairNew: document.getElementById('btn-pair-new'),
   btnDrain: document.getElementById('btn-drain'),
   btnMode: document.getElementById('btn-mode'),
   modeBanner: document.getElementById('mode-banner'),
@@ -115,6 +119,26 @@ async function connectToDevice(device) {
     fwDataCharacteristic = await service.getCharacteristic(CHAR_FW_DATA_UUID);
   } catch(e) {
     console.log("No version/fw-data characteristic — legacy firmware.");
+  }
+
+  // Pairing (fw >= 2.5.0): every command needs a Bluetooth link paired with
+  // the controller's PIN. Android asks for the PIN itself the first time.
+  securityCharacteristic = null;
+  securityState = null;
+  try {
+    securityCharacteristic = await service.getCharacteristic(CHAR_SECURITY_UUID);
+    securityState = new TextDecoder('utf-8').decode(await securityCharacteristic.readValue()).trim();
+    await securityCharacteristic.startNotifications();
+    securityCharacteristic.addEventListener('characteristicvaluechanged', (evt) => {
+      securityState = new TextDecoder('utf-8').decode(evt.target.value).trim();
+    });
+  } catch(e) {
+    console.log("No security characteristic - firmware before 2.5.0.");
+  }
+  if (securityState === "SETUP") {
+    await firstTimePinSetup();
+  } else if (securityState === "SETUP:CLOSED") {
+    alert("The air controller has no pairing PIN yet, and its 10-minute setup window is over.\n\nTurn the controller off and on, reconnect within 10 minutes, and the app will ask for the PIN.");
   }
 
   // Check for status left over from the last update attempt
@@ -169,6 +193,35 @@ async function connectToDevice(device) {
   graphCharacteristic.addEventListener('characteristicvaluechanged', handleGraphData);
 
   onConnected();
+}
+
+// First connect after fw 2.5.0 is installed: the controller has no PIN yet and
+// takes one (once, within 10 min of boot). Right after, it asks this phone to
+// pair, and Android shows its own pairing dialog: type the SAME PIN there.
+async function firstTimePinSetup() {
+  let pin = null;
+  while (true) {
+    pin = prompt("Set up pairing for the air controller.\n\nEnter the 6-digit PIN from your setup steps (first digit not 0). Android will ask for it once more right after.");
+    if (pin === null) return; // cancelled: commands stay locked until a PIN is set
+    pin = pin.trim();
+    if (/^[1-9][0-9]{5}$/.test(pin)) break;
+    alert("The PIN must be exactly 6 digits and not start with 0.");
+  }
+  try {
+    await securityCharacteristic.writeValue(new TextEncoder('utf-8').encode("SETPIN:" + pin));
+    ui.status.innerText = 'PIN saved - enter it again when Android asks to pair';
+  } catch(e) {
+    console.error("SETPIN failed", e);
+    alert("Couldn't save the PIN: " + e.message);
+  }
+}
+
+// A command refused because this phone isn't paired (fw >= 2.5.0)
+function pairingHint(e) {
+  if (!securityState || securityState.startsWith("SETUP")) return null;
+  const m = (e && e.message || "").toLowerCase();
+  if (!/auth|encrypt|insufficient|not permitted|gatt operation failed|unknown reason/.test(m)) return null;
+  return "This phone isn't paired with the air controller. In Android Settings > Bluetooth, forget \"Air Bags\", reconnect here and enter the PIN when asked. A NEW phone needs a paired device to open pairing first (Wi-Fi Setup > PAIR A NEW PHONE).";
 }
 
 // -- AUTO-RECONNECT ON APP OPEN --
@@ -376,6 +429,8 @@ async function sendTimeAndRequestSync() {
     }, 500); // Give ESP32 a moment to process the time setting
   } catch(e) {
     console.error("Time sync failed", e);
+    const hint = pairingHint(e);
+    if (hint) ui.status.innerText = hint;
   }
 }
 
@@ -798,6 +853,13 @@ async function installFirmware(meta) {
   };
 
   try {
+    // fw >= 2.5.0 installs only images signed by the repo's build key; the
+    // signature rides ahead of FWBEGIN (older firmware ignores FWSIG).
+    if (meta.sig) {
+      await cmdCharacteristic.writeValue(encoder.encode("FWSIG:" + meta.sig));
+    } else if (securityState !== null) {
+      throw new Error("This firmware build isn't signed, and the controller only accepts signed builds.");
+    }
     const readyPromise = waitFor(m => m === "FWREADY", 10000, "Update start");
     await cmdCharacteristic.writeValue(encoder.encode(`FWBEGIN:${buf.byteLength}:${meta.md5}`));
     await readyPromise;
@@ -876,6 +938,24 @@ ui.btnOta.addEventListener('click', async () => {
     console.error("Firmware install failed", e);
     ui.status.innerText = 'Update failed: ' + e.message;
     alert("Firmware update failed: " + e.message + "\n\nThe controller is still running its current firmware — you can retry.");
+  }
+});
+
+// -- PAIRING A NEW PHONE (fw >= 2.5.0) --
+// From an already-paired phone: the controller accepts one new pairing for 3
+// minutes. The new phone then connects and types the PIN when Android asks.
+if (ui.btnPairNew) ui.btnPairNew.addEventListener('click', async () => {
+  if (!cmdCharacteristic) return;
+  if (securityState === null) {
+    alert("This controller's firmware is older than 2.5.0 - there is no pairing yet. Install the update first.");
+    return;
+  }
+  if (!confirm("Open pairing for 3 minutes? Then connect the new phone (or the dash screen) and enter the PIN when it asks.")) return;
+  try {
+    await cmdCharacteristic.writeValue(new TextEncoder('utf-8').encode("PAIR:OPEN"));
+    ui.wifiModal.style.display = "none";
+  } catch(e) {
+    alert("Couldn't open pairing: " + (pairingHint(e) || e.message));
   }
 });
 

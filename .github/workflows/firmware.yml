@@ -26,7 +26,9 @@ jobs:
         run: |
           arduino-cli config init --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
+          # Pinned: fw 2.5.0's signature check and pairing were built and tested
+          # on this core. 4.x moves to a new mbedtls/BLE API; bump on purpose only.
+          arduino-cli core install esp32:esp32@3.3.8
 
       - name: Extract firmware version
         id: ver
@@ -58,6 +60,31 @@ jobs:
             exit 1
           fi
 
+      - name: Sign firmware
+        # fw >= 2.5.0 installs only images signed with this key (ECDSA P-256 over
+        # SHA-256, DER). The public half is compiled into the sketch.
+        env:
+          FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
+        run: |
+          if [ -z "$FW_SIGNING_KEY" ]; then
+            if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+              echo "FW_SIGNING_KEY secret missing - refusing to publish an unsigned build" >&2
+              exit 1
+            fi
+            echo "No signing key on this branch build; skipping signature"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$FW_SIGNING_KEY" > "$RUNNER_TEMP/fwkey.pem"
+          openssl dgst -sha256 -sign "$RUNNER_TEMP/fwkey.pem" -out firmware.sig firmware.bin
+          openssl ec -in "$RUNNER_TEMP/fwkey.pem" -pubout -out "$RUNNER_TEMP/fwpub.pem" 2>/dev/null
+          rm -f "$RUNNER_TEMP/fwkey.pem"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/fwpub.pem" -signature firmware.sig firmware.bin
+          # The key in the secret must be the one the sketch trusts
+          KEYLINE=$(sed -n 2p "$RUNNER_TEMP/fwpub.pem")
+          grep -qF "$KEYLINE" ESP32_Air_Suspension.ino || { echo "Signing key does not match the sketch's FW_SIGN_PUBKEY_PEM" >&2; exit 1; }
+          ls -l firmware.sig
+
       - name: Publish to firmware branch
         if: github.ref == 'refs/heads/main'
         env:
@@ -66,14 +93,15 @@ jobs:
           VERSION="${{ steps.ver.outputs.version }}"
           SIZE=$(stat -c%s firmware.bin)
           MD5=$(md5sum firmware.bin | cut -d' ' -f1)
-          printf '{"version":"%s","size":%s,"md5":"%s","commit":"%s","built":"%s"}\n' \
-            "$VERSION" "$SIZE" "$MD5" "$GITHUB_SHA" "$(date -u +%FT%TZ)" > version.json
+          SIG=$(od -An -v -tx1 firmware.sig | tr -d ' \n')
+          printf '{"version":"%s","size":%s,"md5":"%s","sig":"%s","commit":"%s","built":"%s"}\n' \
+            "$VERSION" "$SIZE" "$MD5" "$SIG" "$GITHUB_SHA" "$(date -u +%FT%TZ)" > version.json
           cat version.json
 
           # The app fetches these via raw.githubusercontent.com (CORS-friendly).
           # Orphan branch force-pushed each build so binaries never bloat main's history.
           mkdir fwpub
-          cp firmware.bin version.json fwpub/
+          cp firmware.bin firmware.sig version.json fwpub/
           cd fwpub
           git init -b firmware
           git config user.name "github-actions[bot]"
@@ -90,9 +118,9 @@ jobs:
           TAG="v${{ steps.ver.outputs.version }}"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release $TAG exists — replacing firmware.bin"
-            gh release upload "$TAG" firmware.bin --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" firmware.bin firmware.sig --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" firmware.bin \
+            gh release create "$TAG" firmware.bin firmware.sig \
               --title "Firmware $TAG" \
               --notes "Auto-built from ${GITHUB_SHA}" \
               --latest \

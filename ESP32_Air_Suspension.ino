@@ -4,9 +4,15 @@
   Firmware updates: the app downloads firmware.bin (built by GitHub
   Actions) on the phone and streams it here over BLE (FWBEGIN / raw
   chunks / FWEND); the ESP32 flashes itself and reboots. Integrity is
-  checked by size and MD5 before the new image is accepted.
+  checked by size and MD5, and (fw 2.5.0) the image must carry an
+  ECDSA P-256 signature from the build's signing key — the public half is
+  compiled in below, so only firmware built by this repo's CI installs.
   ArduinoOTA (IDE network port, via OTA:1 + Wi-Fi credentials stored
-  in NVS) remains as a rescue path only.
+  in NVS) remains as a rescue path only, password = the pairing PIN.
+
+  Pairing (fw 2.5.0): every write needs an encrypted, authenticated (PIN)
+  Bluetooth link. Readings stay public (the advertisement and the read /
+  notify characteristics). See the SECURITY section below.
 */
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -21,9 +27,18 @@
 #include <Preferences.h>
 #include <Update.h>
 #include <esp_system.h>
+#include <esp_random.h>
 #include <sys/time.h>
+#include <BLESecurity.h>
+#include "mbedtls/sha256.h"
+#include "mbedtls/pk.h"
+#include "host/ble_store.h"
 
-#define FW_VERSION "2.4.4"
+#if !defined(CONFIG_NIMBLE_ENABLED)
+#error "The pairing code reads NimBLE connection descriptors: build for the ESP32-S3 (NimBLE core)"
+#endif
+
+#define FW_VERSION "2.5.0"
 
 BLEServer* pServer = NULL;
 BLECharacteristic* pCharLeft = NULL;
@@ -35,6 +50,7 @@ BLECharacteristic* pCharOtaStatus = NULL;
 BLECharacteristic* pCharVersion = NULL;
 BLECharacteristic* pCharFwData = NULL;
 BLECharacteristic* pCharMode = NULL;
+BLECharacteristic* pCharSecurity = NULL;
 
 // Wi-Fi credentials live in NVS, set from the app via WIFI: command.
 // Only used for the ArduinoOTA rescue path.
@@ -204,6 +220,45 @@ const int TANK_SENSOR_PIN = 6;
 #define CHAR_VERSION_UUID      "beb5483e-36e7-4688-b7f5-ea07361b26a8"
 #define CHAR_FW_DATA_UUID      "beb5483e-36e8-4688-b7f5-ea07361b26a8"
 #define CHAR_MODE_UUID         "beb5483e-36e9-4688-b7f5-ea07361b26a8"
+#define CHAR_SECURITY_UUID     "beb5483e-36ea-4688-b7f5-ea07361b26a8"
+
+// ---- SECURITY (fw 2.5.0) ----
+// Pairing: the controller "displays" a 6-digit passkey (it has no screen, so
+// the passkey is the PIN saved in NVS) and the phone / dash screen types it.
+// Every writable characteristic needs an encrypted link authenticated with
+// that PIN (the stack refuses the write otherwise, which is also what makes
+// Android pop its pairing dialog). New pairings are accepted only while a
+// pairing window is open; the rest of the time the passkey is a random number
+// nobody knows, so knowing the PIN alone is not enough to add a device.
+//   - No PIN saved yet (first boot of 2.5.0, or after RESETSEC): SETUP. For
+//     10 min after boot the security characteristic takes SETPIN:<6 digits>
+//     from anyone, once; that opens a 10-min pairing window.
+//   - PAIR:OPEN from an already-paired device opens a 3-min window.
+//   - RESETSEC typed on the USB serial console forgets the PIN and every bond
+//     (physical access = the recovery path).
+// The PIN lives only in this controller's NVS and in the house repo's
+// gitignored ESPHome secrets — never in this public repo or its binaries.
+uint32_t pairPin = 0;                 // 0 = not set (SETUP)
+unsigned long pairWindowUntil = 0;    // millis(); pairing allowed while in the future
+bool pairWindowWasOpen = false;
+const unsigned long SETUP_WINDOW_MS = 10UL * 60UL * 1000UL;
+const unsigned long PAIR_WINDOW_MS = 3UL * 60UL * 1000UL;
+const unsigned long SETUP_PAIR_WINDOW_MS = 10UL * 60UL * 1000UL;
+volatile bool pairAttempted = false;  // a NEW pairing reached the passkey step
+volatile int pairLogPending = 0;      // 1 = paired, 2 = pairing failed (logged in loop)
+String securityStatusValue = "";
+unsigned long lastSecurityPublishMs = 0;
+
+// Public half of the firmware signing key. The private half is a GitHub
+// Actions secret (FW_SIGNING_KEY) that CI signs every build with.
+static const char FW_SIGN_PUBKEY_PEM[] =
+  "-----BEGIN PUBLIC KEY-----\n"
+  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfd7pad8U5mBEIMINuXxbtDZ9EGhg\n"
+  "6EyivyC/REj1F1yUaCUA4MLGaWDupyw5jyT46r54ZS4zEvI6Z1qUk4rq7Q==\n"
+  "-----END PUBLIC KEY-----\n";
+uint8_t fwSig[80];                    // DER ECDSA signature from FWSIG:
+size_t fwSigLen = 0;
+mbedtls_sha256_context fwSha;
 
 // ---- VALVE WRAPPER + LIFETIME ACTUATION COUNTERS ----
 // All solenoid writes go through setValve so every OFF->ON edge is counted.
@@ -542,12 +597,126 @@ void serviceDailyMode() {
 }
 
 void abortFwTransfer(const String& reason) {
+  fwSigLen = 0;
   if (fwReceiving) {
     fwReceiving = false;
     Update.abort();
   }
   setOtaStatus("FWERR:" + reason, false);
 }
+
+// ---- SECURITY helpers (fw 2.5.0, see the SECURITY section at the top) ----
+bool pairingOpen() {
+  return pairPin != 0 && (long)(pairWindowUntil - millis()) > 0;
+}
+
+uint32_t randomPasskey() {
+  uint32_t k;
+  do { k = 100000 + (esp_random() % 900000); } while (k == pairPin || k == 123456);
+  return k;
+}
+
+// The passkey NimBLE hands out at the next pairing: the PIN while a pairing
+// window is open, otherwise a fresh random number nobody can know.
+void applyPasskey() {
+  BLESecurity::setPassKey(true, pairingOpen() ? pairPin : randomPasskey());
+}
+
+int bondCount() {
+  ble_addr_t peers[8];
+  int n = 0;
+  if (ble_store_util_bonded_peers(peers, &n, 8) != 0) return -1;
+  return n;
+}
+
+// Called from loop() only (window changes are noticed there), so the String
+// is never written by two tasks. Readable by anyone (no secret in it): SETUP (no PIN yet, SETPIN accepted),
+// SETUP:CLOSED (no PIN, the 10-min window after boot is over), PAIRING:<bonds>
+// or LOCKED:<bonds>.
+void publishSecurityStatus() {
+  String st;
+  if (pairPin == 0) st = millis() < SETUP_WINDOW_MS ? "SETUP" : "SETUP:CLOSED";
+  else st = String(pairingOpen() ? "PAIRING:" : "LOCKED:") + String(bondCount());
+  lastSecurityPublishMs = millis();
+  if (st == securityStatusValue) return;
+  securityStatusValue = st;
+  if (pCharSecurity) {
+    pCharSecurity->setValue(st.c_str());
+    pCharSecurity->notify();
+  }
+  Serial.println("Security: " + st);
+}
+
+bool parsePin(const String& v, uint32_t& out) {
+  if (v.length() != 6) return false;
+  for (unsigned i = 0; i < 6; i++) if (!isDigit(v[i])) return false;
+  out = (uint32_t)v.toInt();
+  return out >= 100000; // six digits, no leading zero (it gets lost in YAML secrets)
+}
+
+void savePin(uint32_t pin) {
+  pairPin = pin;
+  prefs.begin("airsus", false);
+  prefs.putUInt("pin", pin);
+  prefs.end();
+}
+
+// ECDSA P-256 over SHA-256 of the whole image, against the compiled-in key.
+bool signatureValid(const uint8_t digest[32]) {
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  bool ok = mbedtls_pk_parse_public_key(&pk, (const unsigned char *)FW_SIGN_PUBKEY_PEM,
+                                        sizeof(FW_SIGN_PUBKEY_PEM)) == 0 &&
+            mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, digest, 32, fwSig, fwSigLen) == 0;
+  mbedtls_pk_free(&pk);
+  return ok;
+}
+
+// Writes are refused by the stack unless the link is encrypted with the PIN
+// (PROPERTY_WRITE_ENC | _AUTHEN); this re-checks it in the callback anyway.
+bool linkTrusted(ble_gap_conn_desc* desc) {
+  return desc != nullptr && desc->sec_state.encrypted && desc->sec_state.authenticated;
+}
+
+class MySecurityCallbacks : public BLESecurityCallbacks {
+  uint32_t onPassKeyRequest() override { return 0; }      // we display, never type
+  void onPassKeyNotify(uint32_t) override { pairAttempted = true; }  // a NEW pairing (not a reconnect)
+  bool onSecurityRequest() override { return true; }
+  bool onConfirmPIN(uint32_t) override { return false; }  // numeric comparison: never (display-only)
+  void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
+    if (!pairAttempted) return;                            // an existing bond re-encrypting
+    pairAttempted = false;
+    pairLogPending = (desc != nullptr && desc->sec_state.encrypted && desc->sec_state.authenticated) ? 1 : 2;
+  }
+};
+
+// SETUP only: SETPIN:<6 digits>, once, in the first 10 min after boot.
+class MySecurityCharCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pCharacteristic, ble_gap_conn_desc *desc) override {
+    String v = pCharacteristic->getValue();
+    pCharacteristic->setValue(securityStatusValue.c_str()); // never leave the written PIN readable
+    if (!v.startsWith("SETPIN:")) return;
+    if (pairPin != 0) {
+      setOtaStatus("A pairing PIN is already set.", false);
+      return;
+    }
+    if (millis() >= SETUP_WINDOW_MS) {
+      setOtaStatus("Setup window closed. Power the controller off and on, then set the PIN within 10 minutes.", false);
+      return;
+    }
+    uint32_t pin;
+    if (!parsePin(v.substring(7), pin)) {
+      setOtaStatus("The PIN must be 6 digits and not start with 0.", false);
+      return;
+    }
+    savePin(pin);
+    pairWindowUntil = millis() + SETUP_PAIR_WINDOW_MS;
+    applyPasskey();
+    logEvent("PINSET");
+    setOtaStatus("Pairing PIN saved. Enter it when your phone asks to pair.", false);
+    if (desc != nullptr) ble_gap_security_initiate(desc->conn_handle); // pair this phone now
+  }
+};
 
 class MyServerCallbacks: public BLEServerCallbacks {
     void onConnect(BLEServer* pServer) {
@@ -557,6 +726,14 @@ class MyServerCallbacks: public BLEServerCallbacks {
       // client can still find us (and the status broadcast keeps flowing).
       if (connCount < MAX_CONN) BLEDevice::startAdvertising();
     };
+    void onConnect(BLEServer* pServer, ble_gap_conn_desc* desc) {
+      pairAttempted = false;
+      applyPasskey();  // a fresh random passkey per connection while locked
+      // Ask for encryption at once: a paired device re-encrypts with its stored
+      // key; a new one gets the phone's pairing dialog (useful only while a
+      // pairing window is open). In SETUP the PIN comes first (SETPIN).
+      if (pairPin != 0 && desc != nullptr) ble_gap_security_initiate(desc->conn_handle);
+    }
     void onDisconnect(BLEServer* pServer) {
       if (connCount > 0) connCount--;
       deviceConnected = connCount > 0;
@@ -595,7 +772,8 @@ class MyServerCallbacks: public BLEServerCallbacks {
 };
 
 class MyCmdCallbacks: public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic *pCharacteristic) {
+    void onWrite(BLECharacteristic *pCharacteristic, ble_gap_conn_desc *desc) override {
+      if (!linkTrusted(desc)) return; // fw 2.5.0: paired devices only
       String rxValue = pCharacteristic->getValue(); // Now officially String for > 3.0.0
 
       // Expected format: SET:80:85  (Left:Right); "-" leaves that side
@@ -723,6 +901,45 @@ class MyCmdCallbacks: public BLECharacteristicCallbacks {
                  (unsigned)histSz, hRows, hFirst, hLast, histWriteErrors,
                  (unsigned)evSz, (unsigned)ESP.getFreeHeap());
         setOtaStatus(String(buf), false);
+      } else if (rxValue == "PAIR:OPEN") {
+        // From a paired device: let ONE more phone (or a replaced screen) pair.
+        pairWindowUntil = millis() + PAIR_WINDOW_MS;
+        applyPasskey();
+        logEvent("PAIROPEN");
+        setOtaStatus("Pairing open for 3 minutes. Connect the new device and enter the PIN.", false);
+      } else if (rxValue == "PAIR:CLOSE") {
+        pairWindowUntil = millis();
+        applyPasskey();
+        setOtaStatus("Pairing closed.", false);
+      } else if (rxValue.startsWith("SETPIN:")) {
+        // Change the PIN. Devices already paired keep working (they use their
+        // stored key, not the PIN); the dash screen's secrets need the new one
+        // only for its next fresh pairing.
+        uint32_t pin;
+        if (!parsePin(rxValue.substring(7), pin)) {
+          setOtaStatus("The PIN must be 6 digits and not start with 0.", false);
+          return;
+        }
+        savePin(pin);
+        applyPasskey();
+        logEvent("PINSET");
+        setOtaStatus("Pairing PIN changed.", false);
+      } else if (rxValue.startsWith("FWSIG:")) {
+        // DER ECDSA signature of the image, hex; must come before FWBEGIN.
+        String hex = rxValue.substring(6);
+        hex.trim();
+        fwSigLen = 0;
+        if (hex.length() < 16 || hex.length() % 2 != 0 || hex.length() / 2 > sizeof(fwSig)) {
+          setOtaStatus("FWERR:bad signature format", false);
+          return;
+        }
+        for (unsigned i = 0; i < hex.length(); i += 2) {
+          char b[3] = { hex[i], hex[i + 1], 0 };
+          char *end;
+          long v = strtol(b, &end, 16);
+          if (*end != 0) { fwSigLen = 0; setOtaStatus("FWERR:bad signature format", false); return; }
+          fwSig[fwSigLen++] = (uint8_t)v;
+        }
       } else if (rxValue.startsWith("WIFI:")) {
         // Format: WIFI:<ssid>\n<password>  (newline separator — not valid in either field)
         String payload = rxValue.substring(5);
@@ -752,6 +969,11 @@ class MyCmdCallbacks: public BLECharacteristicCallbacks {
           setOtaStatus("FWERR:bad size or md5", false);
           return;
         }
+        if (fwSigLen == 0) {
+          // fw 2.5.0: only images signed by the repo's build key install.
+          setOtaStatus("FWERR:unsigned firmware refused (update the app, then retry)", false);
+          return;
+        }
         commandReceived = false;
         drainPhase = DRAIN_OFF; // valves shut just below
         stopAllSolenoids();
@@ -763,6 +985,8 @@ class MyCmdCallbacks: public BLECharacteristicCallbacks {
           return;
         }
         Update.setMD5(md5.c_str());
+        mbedtls_sha256_init(&fwSha);
+        mbedtls_sha256_starts(&fwSha, 0);
         fwExpectedSize = size;
         fwReceived = 0;
         fwChunkCount = 0;
@@ -781,6 +1005,17 @@ class MyCmdCallbacks: public BLECharacteristicCallbacks {
           setOtaStatus("FWERR:size mismatch, got " + String(fwReceived) + " of " + String(fwExpectedSize), false);
           return;
         }
+        uint8_t digest[32];
+        mbedtls_sha256_finish(&fwSha, digest);
+        mbedtls_sha256_free(&fwSha);
+        if (!signatureValid(digest)) {
+          Update.abort();
+          fwSigLen = 0;
+          logEvent("FWBADSIG");
+          setOtaStatus("FWERR:signature check failed - not an official build", false);
+          return;
+        }
+        fwSigLen = 0;
         if (!Update.end(true)) { // verifies MD5
           setOtaStatus(String("Update failed: ") + Update.errorString(), true);
           return;
@@ -819,7 +1054,8 @@ class MyCmdCallbacks: public BLECharacteristicCallbacks {
 };
 
 class MyFwDataCallbacks: public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic *pCharacteristic) {
+    void onWrite(BLECharacteristic *pCharacteristic, ble_gap_conn_desc *desc) override {
+      if (!linkTrusted(desc)) return; // fw 2.5.0: paired devices only
       if (!fwReceiving) return;
 
       // Raw binary chunk — must use getData/getLength (firmware bytes contain NULs)
@@ -831,6 +1067,7 @@ class MyFwDataCallbacks: public BLECharacteristicCallbacks {
         abortFwTransfer(String("flash write failed: ") + Update.errorString());
         return;
       }
+      mbedtls_sha256_update(&fwSha, data, len);
       fwReceived += len;
       fwChunkCount++;
       fwLastChunkTime = millis();
@@ -845,7 +1082,8 @@ class MyFwDataCallbacks: public BLECharacteristicCallbacks {
 };
 
 class MyOtaStatusCallbacks: public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic *pCharacteristic) {
+    void onWrite(BLECharacteristic *pCharacteristic, ble_gap_conn_desc *desc) override {
+      if (!linkTrusted(desc)) return; // fw 2.5.0: paired devices only
       String rxValue = pCharacteristic->getValue();
       if (rxValue == "CLEAR") {
         pCharacteristic->setValue("");
@@ -857,7 +1095,8 @@ class MyOtaStatusCallbacks: public BLECharacteristicCallbacks {
 };
 
 class MyGraphCallbacks: public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic *pCharacteristic) {
+    void onWrite(BLECharacteristic *pCharacteristic, ble_gap_conn_desc *desc) override {
+      if (!linkTrusted(desc)) return; // fw 2.5.0: paired devices only
       String rxValue = pCharacteristic->getValue();
 
       if (rxValue.startsWith("TIME:")) {
@@ -1009,7 +1248,22 @@ void setup() {
   // Recorded with its true epoch once the clock is known
   logEvent(String("BOOT:") + resetReasonStr() + ":v" FW_VERSION);
 
+  prefs.begin("airsus", true);
+  pairPin = prefs.getUInt("pin", 0);
+  prefs.end();
+
   BLEDevice::init("Air Bags");
+  // fw 2.5.0 pairing: we "display" the passkey (= the PIN), the phone types
+  // it; bonding + MITM + LE Secure Connections. Security is started by hand in
+  // onConnect (the library's own auto-start keeps ONE global flag and would
+  // skip the second client).
+  BLESecurity::setCapability(ESP_IO_CAP_OUT);
+  BLESecurity::setAuthenticationMode(true, true, true);
+  BLESecurity::setInitEncryptionKey();
+  BLESecurity::setRespEncryptionKey();
+  BLESecurity::setForceAuthentication(false);
+  applyPasskey();
+  BLEDevice::setSecurityCallbacks(new MySecurityCallbacks());
   BLEDevice::setMTU(517); // large MTU speeds up BLE firmware transfer
   // fw 2.4.4: full BLE transmit power. The S3's default is +9 dBm and it can do
   // +20; from the truck's dash the screen heard this controller at only -91 to
@@ -1037,16 +1291,16 @@ void setup() {
   pCharTank->addDescriptor(new BLE2902());
 
   // Command RX
-  pCharCmd = pService->createCharacteristic(CHAR_CMD_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  pCharCmd = pService->createCharacteristic(CHAR_CMD_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_WRITE_ENC | BLECharacteristic::PROPERTY_WRITE_AUTHEN);
   pCharCmd->setCallbacks(new MyCmdCallbacks());
 
   // Graph Data
-  pCharGraph = pService->createCharacteristic(CHAR_GRAPH_UUID, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_WRITE);
+  pCharGraph = pService->createCharacteristic(CHAR_GRAPH_UUID, BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_ENC | BLECharacteristic::PROPERTY_WRITE_AUTHEN);
   pCharGraph->addDescriptor(new BLE2902());
   pCharGraph->setCallbacks(new MyGraphCallbacks());
 
   // OTA Status (notify carries FWREADY/FWACK/FWOK/FWERR + human-readable messages)
-  pCharOtaStatus = pService->createCharacteristic(CHAR_OTA_STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+  pCharOtaStatus = pService->createCharacteristic(CHAR_OTA_STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_WRITE_ENC | BLECharacteristic::PROPERTY_WRITE_AUTHEN);
   pCharOtaStatus->addDescriptor(new BLE2902());
   pCharOtaStatus->setCallbacks(new MyOtaStatusCallbacks());
 
@@ -1061,7 +1315,7 @@ void setup() {
   pCharVersion->setValue(FW_VERSION);
 
   // Firmware binary chunks (write-without-response for throughput)
-  pCharFwData = pService->createCharacteristic(CHAR_FW_DATA_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  pCharFwData = pService->createCharacteristic(CHAR_FW_DATA_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_WRITE_ENC | BLECharacteristic::PROPERTY_WRITE_AUTHEN);
   pCharFwData->setCallbacks(new MyFwDataCallbacks());
 
   // Drive mode + DAILY status ("T" or "D:<OK|FILL|DEFL|LOWTANK|LOWBAGS>:<target>")
@@ -1069,6 +1323,13 @@ void setup() {
   pCharMode->addDescriptor(new BLE2902());
   modeStatusValue = (driveMode == MODE_DAILY) ? ("D:OK:" + String(dailyTargetPsi)) : String("T");
   pCharMode->setValue(modeStatusValue.c_str());
+
+  // Pairing state (fw 2.5.0): readable by anyone, and the only characteristic
+  // that takes a write from an unpaired device - SETPIN, in SETUP only.
+  pCharSecurity = pService->createCharacteristic(CHAR_SECURITY_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+  pCharSecurity->addDescriptor(new BLE2902());
+  pCharSecurity->setCallbacks(new MySecurityCharCallbacks());
+  publishSecurityStatus();
 
   pService->start();
 
@@ -1084,6 +1345,49 @@ void setup() {
 
 unsigned long lastSensorUpdate = 0;
 unsigned long lastControlUpdate = 0;
+
+// fw 2.5.0: pairing-window bookkeeping + the USB-serial recovery command.
+String serialLine = "";
+void serviceSecurity() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (serialLine.length() < 32) serialLine += c;
+      continue;
+    }
+    String cmd = serialLine;
+    serialLine = "";
+    cmd.trim();
+    if (cmd == "RESETSEC") {
+      // Physical access only: forget the PIN and every paired device. The
+      // controller comes back in SETUP (10 min to set a new PIN from the app).
+      Serial.println("RESETSEC: forgetting the pairing PIN and all bonds, rebooting...");
+      prefs.begin("airsus", false);
+      prefs.remove("pin");
+      prefs.end();
+      ble_store_clear();
+      logEvent("RESETSEC");
+      delay(300);
+      ESP.restart();
+    } else if (cmd.length() > 0) {
+      Serial.println("Serial commands: RESETSEC");
+    }
+  }
+
+  const bool nowOpen = pairingOpen();
+  if (nowOpen != pairWindowWasOpen) {
+    pairWindowWasOpen = nowOpen;
+    applyPasskey();           // window closed -> random passkey again
+    publishSecurityStatus();
+  }
+  if (pairLogPending) {
+    logEvent(pairLogPending == 1 ? "PAIRED" : "PAIRFAIL");
+    pairLogPending = 0;
+    publishSecurityStatus();  // bond count changed
+  }
+  if (millis() - lastSecurityPublishMs > 5000) publishSecurityStatus(); // SETUP -> SETUP:CLOSED
+}
 
 void loop() {
   if (otaMode) {
@@ -1116,6 +1420,8 @@ void loop() {
           Serial.printf("Error[%u]: ", error);
         });
 
+        // fw 2.5.0: the rescue port asks for the pairing PIN as its password.
+        if (pairPin != 0) ArduinoOTA.setPassword(String(pairPin).c_str());
         ArduinoOTA.begin();
         setOtaStatus("IDE rescue port open on " + WiFi.localIP().toString() + " for 5 minutes.", false);
       } else if (millis() - otaStartTime > 20000) { // 20s timeout
@@ -1142,6 +1448,8 @@ void loop() {
   if (fwReceiving && millis() - fwLastChunkTime > 30000) {
     abortFwTransfer("transfer stalled (no data for 30s)");
   }
+
+  serviceSecurity();
 
   // --- 1. SENSOR READING & NOTIFICATION ---
   // Runs whether or not a phone is connected: DAILY maintenance needs

@@ -22,12 +22,27 @@ The app reads the installed firmware version over BLE and fetches
 2. The app streams it to the ESP32 **over Bluetooth** in 200-byte chunks
    with an ack every 64 chunks (`FWBEGIN:<size>:<md5>` → `FWREADY` →
    chunks → `FWACK:<n>` → `FWEND` → `FWOK`).
-3. The ESP32 writes it to the spare OTA slot, verifies size and MD5, and
-   only then reboots into it. A failed or interrupted transfer aborts
+3. The ESP32 writes it to the spare OTA slot, verifies size, MD5 and (fw ≥ 2.5.0)
+   the build signature, and only then reboots into it. A failed or interrupted transfer aborts
    harmlessly — the running firmware is untouched.
 
 The outcome message is persisted across the reboot and shown in the app on
 the next connect.
+
+### Signed builds (fw ≥ 2.5.0)
+
+CI signs every build: ECDSA P-256 over SHA-256 of `firmware.bin`, with the
+private key in the repo's Actions secret `FW_SIGNING_KEY`. The signature is
+published as `firmware.sig` and as hex in `version.json` (`"sig"`); the app
+sends it as `FWSIG:<hex>` before `FWBEGIN`. The public key is compiled into the
+sketch (`FW_SIGN_PUBKEY_PEM`), and the controller refuses `FWBEGIN` without a
+signature and `FWEND` when the image doesn't match it. A build on `main`
+without the secret fails rather than publishing an unsigned image. Rotating the
+key means a new public key in the sketch, signed with the OLD key, then the new
+secret.
+
+The CI core is pinned (`esp32:esp32@3.3.8`), because the signature check and
+pairing were built and tested against it.
 
 ### Rescue path
 
@@ -35,7 +50,7 @@ If a bad firmware ever makes BLE updates impossible, the Wi-Fi Setup modal
 has **OPEN IDE RESCUE PORT**: the controller joins Wi-Fi (credentials saved
 in its flash via the app — they are not in this repo) and exposes the
 classic ArduinoOTA network port for 5 minutes, so a fix can be pushed from
-the Arduino IDE.
+the Arduino IDE. From fw 2.5.0 the port's password is the pairing PIN.
 
 ### Releasing a new firmware version
 
@@ -45,6 +60,29 @@ the Arduino IDE.
 
 CI fails the build if the binary exceeds the 1280KB OTA app slot of the
 default 4MB partition scheme.
+
+## Pairing (fw ≥ 2.5.0)
+
+Readings stay public (the advertisement and the read/notify characteristics).
+Every **write** needs a Bluetooth link that is encrypted and authenticated with
+the controller's 6-digit PIN; anything else is refused by the BLE stack.
+
+- **The PIN is not in this repo or in any build.** It lives in the
+  controller's flash, set once at first boot: with no PIN saved the security
+  characteristic (`…36ea…`) reads `SETUP` and takes `SETPIN:<6 digits>` (first
+  digit not 0) from the app, once, within 10 minutes of boot. The app asks for
+  it on connect; Android then asks for the same PIN in its pairing dialog.
+- **New devices pair only while a pairing window is open** — 10 minutes after
+  `SETPIN`, or 3 minutes after `PAIR:OPEN` from an already-paired device (app:
+  Wi-Fi Setup → *PAIR A NEW PHONE*). The rest of the time the controller offers
+  a random passkey, so knowing the PIN alone does not add a device.
+- Up to 3 bonds (the phone, the dash screen, one spare); a 4th pairing replaces
+  the oldest.
+- **Recovery:** `RESETSEC` + Enter on the USB serial console (115200) forgets
+  the PIN and every bond and reboots into `SETUP`.
+- The security characteristic reads `SETUP`, `SETUP:CLOSED` (no PIN and the
+  10-minute window is over: power-cycle), `PAIRING:<bonds>` or `LOCKED:<bonds>`.
+- Events: `PINSET`, `PAIROPEN`, `PAIRED`, `PAIRFAIL`, `RESETSEC`, `FWBADSIG`.
 
 ## Drive modes (fw ≥ 2.1.0)
 
@@ -71,7 +109,10 @@ default 4MB partition scheme.
 | `DUMP:1` / `DUMP:0` | Open/close the tank dump relay (no dump valve is currently plumbed — command kept for future hardware; not exposed in the app) |
 | `WIFI:<ssid>\n<pass>` | Save Wi-Fi credentials to flash (rescue mode only) |
 | `FWBEGIN:<size>:<md5>` / chunks / `FWEND` / `FWABORT` | BLE firmware update |
-| `OTA:1` | Rescue mode: join Wi-Fi, open ArduinoOTA IDE port for 5 min |
+| `OTA:1` | Rescue mode: join Wi-Fi, open ArduinoOTA IDE port for 5 min (password = PIN, fw ≥ 2.5.0) |
+| `FWSIG:<hex>` | Signature of the image about to be sent (fw ≥ 2.5.0, required before `FWBEGIN`) |
+| `PAIR:OPEN` / `PAIR:CLOSE` | Open/close a 3-min window for one more device to pair (fw ≥ 2.5.0) |
+| `SETPIN:<6 digits>` | Change the pairing PIN (paired devices keep working); on the security characteristic, the one-time first PIN |
 | `MODE:TOW` / `MODE:DAILY` | Switch drive mode (persisted) |
 | `DTGT:<psi>` | Set the DAILY hold target, 5–50 (persisted) |
 | `STATS` | Reply with lifetime valve actuation counters (NVS-persisted) |
