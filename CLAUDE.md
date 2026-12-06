@@ -11,33 +11,35 @@ rule restated here applies to every agent that talks to him from this repo.
 Chat cannot colour text, so **the emoji is the colour, and one emoji always means one thing**.
 The master copy is in the house repo; change it there first, then here.
 
-1. **Result first.** Line one is the outcome in one bold sentence, led by its status mark.
+1. **Result first, said once.** Line one is the outcome in one bold sentence, led by its
+   status mark. Nothing below repeats it: no section that restates what was done.
 2. **Four status marks, and only these:** ✅ done / worked / checked · ⚠️ heads-up, needs a
    look · ❌ failed / broken · ⏳ waiting / scheduled / still running. A bullet that reports a
    result starts with its mark.
-3. **Each section is a `###` heading with its fixed emoji**, used in this order, and only the
-   ones the reply needs:
+3. **About 10 lines, whole reply.** Longer only when he asks for detail or something failed.
+4. **A middle section only when it adds something line one does not hold**, as a `###` heading
+   with its fixed emoji, at most three bullets each:
 
-   | Section | Heading | Shape |
+   | Section | Heading | Use it for |
    |---|---|---|
-   | What was found | `### 🔎 What I found` | bullets |
-   | What was changed | `### 🛠️ What I changed` | bullets |
-   | A schedule or timeline | `### 🕐 Schedule` | table, time in the first column |
-   | Things to know | `### 💡 Things to know` | bullets |
-   | Anything Paul must do | `### 👉 For you` | numbered list, or the one line "Nothing to do" |
-   | Where it was written down | `### 📒 Noted` | one line: the doc that now holds it |
-   | What happens next | `### ⏭️ Next` | one or two lines |
+   | What was found | `### 🔎 What I found` | findings he asked for |
+   | What was changed | `### 🛠️ What I changed` | changes line one could not carry |
+   | A schedule or timeline | `### 🕐 Schedule` | a table, time in the first column |
+   | Background | `### 💡 Things to know` | **at most two one-line bullets**, each a warning or something that changes what he does or decides. Never how it was done or what was checked |
 
-   **No sync summary.** What was flashed or deployed and which checks passed are not reported;
-   the ✅ first line covers it. Only a failure or a surprise is said, as one ⚠️ or ❌ bullet.
-   A reply that changed something ends on 👉 For you, 📒 Noted, ⏭️ Next.
-
-4. **Bullets:** a bold lead of 2–4 words, then one or two lines. No bullet runs past three lines.
-5. **A table for anything with a time, one row per device, or a before / after.** Never a table
-   for two items.
-6. **One emoji per heading or bullet, at its start.** Never inside a sentence, never two
-   together, never as decoration. A section that is not in the table gets a plain heading.
-7. **Short stays short.** A one- or two-sentence answer is plain text with at most one status
-   mark and no headings. A check-in that found nothing wrong is one ✅ line.
-8. **Scope:** chat replies, check-ins and scheduled-task reports. Commit and PR text keep their
+5. **The ending is two plain lines, no headings:**
+   - `📒 Noted:` the doc that now holds it, by name. No file lists, no PR numbers. Left
+     out when nothing was written down.
+   - `👉 Next:` **one line that is both "for you" and "what's next"**: his step if there is
+     one, else what happens next, else `nothing for you`. Always present on a reply that
+     changed something. Several steps for him become a short numbered list under it.
+6. **No sync summary.** What was flashed or deployed and which checks passed is said only when it
+   failed or surprised, as one ⚠️ or ❌ bullet.
+7. **Bullets:** a bold lead of 2–4 words, then one line, two at most. A table only for times,
+   one row per device, or a before / after; never for two items.
+8. **One emoji per heading or line, at its start.** Never inside a sentence, never two
+   together, never as decoration.
+9. **Short stays short.** A one- or two-sentence answer is plain text with at most one status
+   mark, no headings and no ending lines. A check-in that found nothing wrong is one ✅ line.
+10. **Scope:**8. **Scope:** chat replies, check-ins and scheduled-task reports. Commit and PR text keep their
    own style.
