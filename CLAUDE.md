@@ -24,9 +24,13 @@ The master copy is in the house repo; change it there first, then here.
    | What was changed | `### 🛠️ What I changed` | bullets |
    | A schedule or timeline | `### 🕐 Schedule` | table, time in the first column |
    | Things to know | `### 💡 Things to know` | bullets |
-   | Anything Paul must do | `### 👉 Your steps` | numbered list |
-   | After a flash or deploy | `### 🔄 Sync summary` | 🚀 Deployed · 🧳 Rode along · 🔍 Checks · 👉 For you |
+   | Anything Paul must do | `### 👉 For you` | numbered list, or the one line "Nothing to do" |
+   | Where it was written down | `### 📒 Noted` | one line: the doc that now holds it |
    | What happens next | `### ⏭️ Next` | one or two lines |
+
+   **No sync summary.** What was flashed or deployed and which checks passed are not reported;
+   the ✅ first line covers it. Only a failure or a surprise is said, as one ⚠️ or ❌ bullet.
+   A reply that changed something ends on 👉 For you, 📒 Noted, ⏭️ Next.
 
 4. **Bullets:** a bold lead of 2–4 words, then one or two lines. No bullet runs past three lines.
 5. **A table for anything with a time, one row per device, or a before / after.** Never a table
