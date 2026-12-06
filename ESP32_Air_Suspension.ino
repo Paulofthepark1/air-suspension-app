@@ -38,7 +38,7 @@
 #error "The pairing code reads NimBLE connection descriptors: build for the ESP32-S3 (NimBLE core)"
 #endif
 
-#define FW_VERSION "2.5.1"
+#define FW_VERSION "2.5.2"
 
 BLEServer* pServer = NULL;
 BLECharacteristic* pCharLeft = NULL;
@@ -106,7 +106,7 @@ bool commandReceived = false; // Solenoids stay off until user sends SET
 // does). Layout (14 bytes after the AD header): FF FF (company id 0xFFFF,
 // "no company" / private use), 'A' 'B', layout version 1, left psi, right
 // psi, tank psi (0-150, 255 = no sensor), mode (0 TOW, 1 DAILY), daily
-// status (0 OK, 1 FILL, 2 DEFL, 3 LOWTANK, 4 LOWBAGS), daily target, flags
+// status (0 OK, 1 FILL, 2 DEFL, 3 LOWTANK, 4 LOWBAGS, 5 LEAK), daily target, flags
 // (bit0 air-down running, bit1 TOW adjustment running, bit2 firmware
 // transfer, bit3 a client is connected), TOW target left, TOW target right.
 // fw 2.4.3: the essentials ALSO ride in the main advertisement, because a scan
@@ -142,6 +142,19 @@ const unsigned long DAILY_COOLDOWN_MS = 45000;  // wait between capped attempts
 // get time to settle before the next decision.
 const unsigned long DAILY_SUSTAIN_MS = 5000;    // out-of-band must persist this long
 const unsigned long DAILY_SETTLE_MS = 10000;    // hold-off after any daily valve closes
+// fw 2.5.2 leak guard: a bag that a full fill attempt can't raise has a leak (or
+// a burst line). Without a stop it was retried every ~75 s forever, draining the
+// tank and running the compressor non-stop. After DAILY_FILL_MAX_FAILS capped
+// attempts in a row that each gained less than DAILY_FILL_MIN_GAIN psi, that
+// side stops filling and the status reads LEAK. It fills again on its own once
+// its pressure rises DAILY_LEAK_RESUME_PSI above where it stopped (bag fixed and
+// aired up by hand), on any mode or target command, or after a reboot.
+const int DAILY_FILL_MAX_FAILS = 3;
+const int DAILY_FILL_MIN_GAIN = 1;
+const int DAILY_LEAK_RESUME_PSI = 2;
+int dailyFillFails[2] = {0, 0};                 // [0] left, [1] right
+bool dailyFillStopped[2] = {false, false};
+int dailyStopPsi[2] = {0, 0};
 
 bool dailyFillingL = false, dailyFillingR = false;
 bool dailyDeflatingL = false, dailyDeflatingR = false;
@@ -463,6 +476,11 @@ void publishModeStatus(const String& s) {
   Serial.println("Mode status: " + s);
 }
 
+void clearLeakGuard() {
+  dailyFillFails[0] = dailyFillFails[1] = 0;
+  dailyFillStopped[0] = dailyFillStopped[1] = false;
+}
+
 void resetDailyState() {
   dailyFillingL = dailyFillingR = false;
   dailyDeflatingL = dailyDeflatingR = false;
@@ -470,6 +488,7 @@ void resetDailyState() {
   dailyHighSinceL = dailyLowSinceL = 0;
   dailyHighSinceR = dailyLowSinceR = 0;
   dailySettleUntil = 0;
+  clearLeakGuard();
 }
 
 void setDriveMode(DriveMode m) {
@@ -510,6 +529,13 @@ void serviceDailySide(int psi, int inPin, int outPin,
     return;
   }
 
+  const int si = (side == 'L') ? 0 : 1;
+  if (dailyFillStopped[si] && psi >= dailyStopPsi[si] + DAILY_LEAK_RESUME_PSI) {
+    dailyFillStopped[si] = false;        // pressure came back: aired up by hand
+    dailyFillFails[si] = 0;
+    logEvent(String("DLEAKCLR") + side + ":" + String(psi));
+  }
+
   if (deflating) {
     if (psi <= dailyTargetPsi) {
       deflating = false;
@@ -525,6 +551,7 @@ void serviceDailySide(int psi, int inPin, int outPin,
       filling = false;
       setValve(inPin, false);
       dailySettleUntil = millis() + DAILY_SETTLE_MS;
+      dailyFillFails[si] = 0;
       logEvent(String("DFILL") + side + ":" + String((millis() - fillStart) / 1000) + "s:" + String(fillFrom) + ">" + String(psi));
     } else if (millis() - fillStart > DAILY_FILL_MAX_MS) {
       filling = false;
@@ -533,6 +560,14 @@ void serviceDailySide(int psi, int inPin, int outPin,
       dailySettleUntil = millis() + DAILY_SETTLE_MS;
       logEvent(String("DFILLCAP") + side + ":" + String(fillFrom) + ">" + String(psi));
       Serial.println("Daily fill attempt capped; cooling down.");
+      if (psi - fillFrom >= DAILY_FILL_MIN_GAIN) {
+        dailyFillFails[si] = 0;          // slow, but it is filling
+      } else if (++dailyFillFails[si] >= DAILY_FILL_MAX_FAILS) {
+        dailyFillStopped[si] = true;
+        dailyStopPsi[si] = psi;
+        logEvent(String("DLEAK") + side + ":" + String(psi));
+        Serial.println("Daily fill stopped on this side: 3 attempts gained nothing (leak?).");
+      }
     } else if (!tankOk) {
       filling = false;
       setValve(inPin, false);
@@ -562,6 +597,8 @@ void serviceDailySide(int psi, int inPin, int outPin,
   } else if (low && millis() - lowSince >= DAILY_SUSTAIN_MS) {
     if (!tankOk) {
       wantsButCant = true;
+    } else if (dailyFillStopped[si]) {
+      // leak guard: this side doesn't fill until the pressure comes back
     } else if (millis() >= cooldownUntil) {
       filling = true;
       fillStart = millis();
@@ -589,17 +626,19 @@ void serviceDailyMode() {
   bool bagsCritical = ((leftPsi >= 0 && leftPsi < DAILY_MIN_PSI) ||
                        (rightPsi >= 0 && rightPsi < DAILY_MIN_PSI)) && !tankOk;
   String st;
-  if (bagsCritical) { st = "LOWBAGS"; dailyStatusCode = 4; }
+  if (dailyFillStopped[0] || dailyFillStopped[1]) { st = "LEAK"; dailyStatusCode = 5; }
+  else if (bagsCritical) { st = "LOWBAGS"; dailyStatusCode = 4; }
   else if (wantsButCant) { st = "LOWTANK"; dailyStatusCode = 3; }
   else if (dailyFillingL || dailyFillingR) { st = "FILL"; dailyStatusCode = 1; }
   else if (dailyDeflatingL || dailyDeflatingR) { st = "DEFL"; dailyStatusCode = 2; }
   else { st = "OK"; dailyStatusCode = 0; }
 
   // Log warning transitions to the event log
-  if ((st == "LOWTANK" || st == "LOWBAGS") && st != lastDailyWarn) {
+  const bool warn = (st == "LOWTANK" || st == "LOWBAGS" || st == "LEAK");
+  if (warn && st != lastDailyWarn) {
     logEvent("WARN:" + st);
   }
-  lastDailyWarn = (st == "LOWTANK" || st == "LOWBAGS") ? st : "";
+  lastDailyWarn = warn ? st : "";
 
   publishModeStatus("D:" + st + ":" + String(dailyTargetPsi));
 }
@@ -840,6 +879,7 @@ class MyCmdCallbacks: public BLECharacteristicCallbacks {
         if (t < DAILY_MIN_PSI) t = DAILY_MIN_PSI;
         if (t > 50) t = 50;
         dailyTargetPsi = t;
+        clearLeakGuard();                // a new target = try again
         prefs.begin("airsus", false);
         prefs.putInt("dtgt", t);
         prefs.end();
@@ -1326,7 +1366,7 @@ void setup() {
   pCharFwData = pService->createCharacteristic(CHAR_FW_DATA_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_WRITE_ENC | BLECharacteristic::PROPERTY_WRITE_AUTHEN);
   pCharFwData->setCallbacks(new MyFwDataCallbacks());
 
-  // Drive mode + DAILY status ("T" or "D:<OK|FILL|DEFL|LOWTANK|LOWBAGS>:<target>")
+  // Drive mode + DAILY status ("T" or "D:<OK|FILL|DEFL|LOWTANK|LOWBAGS|LEAK>:<target>")
   pCharMode = pService->createCharacteristic(CHAR_MODE_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   pCharMode->addDescriptor(new BLE2902());
   modeStatusValue = (driveMode == MODE_DAILY) ? ("D:OK:" + String(dailyTargetPsi)) : String("T");

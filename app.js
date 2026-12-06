@@ -1054,14 +1054,15 @@ ui.btnWifiSave.addEventListener('click', async () => {
 
 // -- DRIVE MODES (fw >= 2.1.0) --
 // Mode characteristic value: "T" (tow) or "D:<status>:<target>" where
-// status is OK | FILL | DEFL | LOWTANK | LOWBAGS
+// status is OK | FILL | DEFL | LOWTANK | LOWBAGS | LEAK (fw >= 2.5.2)
 
 const DAILY_STATUS_TEXT = {
   OK: "Holding — bags OK",
   FILL: "Topping up...",
   DEFL: "Releasing down to target...",
   LOWTANK: "Waiting on tank pressure",
-  LOWBAGS: "BAGS LOW — need air now!"
+  LOWBAGS: "BAGS LOW — need air now!",
+  LEAK: "Stopped filling — possible leak"
 };
 
 function handleModeValue(val) {
@@ -1078,10 +1079,12 @@ function handleModeValue(val) {
 
   // Escalate warnings to a system notification on transition
   const status = modeInfo.daily ? modeInfo.status : null;
-  if ((status === "LOWTANK" || status === "LOWBAGS") && status !== lastWarnedStatus) {
+  if ((status === "LOWTANK" || status === "LOWBAGS" || status === "LEAK") && status !== lastWarnedStatus) {
     systemNotify(
-      status === "LOWBAGS" ? "Air bags critically low!" : "Air tank too low",
-      status === "LOWBAGS"
+      status === "LEAK" ? "Air bag may be leaking" : status === "LOWBAGS" ? "Air bags critically low!" : "Air tank too low",
+      status === "LEAK"
+        ? "3 fills in a row didn't raise a bag, so the controller stopped filling it. Check the bag and its line."
+        : status === "LOWBAGS"
         ? "Bags are under 5 PSI and the tank can't fill them. Turn the compressor on now."
         : "Tank pressure is too low to top up the bags. Turn the compressor on."
     );
@@ -1100,7 +1103,10 @@ function applyModeUI() {
     ui.dailyTarget.innerText = modeInfo.target;
     ui.dailyStatus.innerText = DAILY_STATUS_TEXT[modeInfo.status] || "—";
 
-    if (modeInfo.status === "LOWBAGS") {
+    if (modeInfo.status === "LEAK") {
+      ui.modeBanner.innerText = "⚠ Stopped filling: 3 tries didn't raise a bag (leak or burst line?). It resumes when the bag holds air again, or set the target to try again now.";
+      ui.modeBanner.style.display = 'block';
+    } else if (modeInfo.status === "LOWBAGS") {
       ui.modeBanner.innerText = "⚠ BAGS UNDER 5 PSI — tank can't fill them. Turn the compressor ON!";
       ui.modeBanner.style.display = 'block';
     } else if (modeInfo.status === "LOWTANK") {
@@ -1402,7 +1408,11 @@ function humanizeEvent(code) {
     case p[0] === 'MODE':
       return { text: `Mode switched to ${p[1]}` };
     case p[0] === 'WARN':
-      return { text: p[1] === 'LOWBAGS' ? 'BAGS LOW and tank can\'t fill them' : 'Tank too low to top up bags', warn: true };
+      return { text: p[1] === 'LEAK' ? 'Stopped filling: possible leak' : p[1] === 'LOWBAGS' ? 'BAGS LOW and tank can\'t fill them' : 'Tank too low to top up bags', warn: true };
+    case p[0].startsWith('DLEAKCLR'):
+      return { text: `Leak stop cleared on the ${side(p[0])} bag (${p[1]} PSI), filling again` };
+    case p[0].startsWith('DLEAK'):
+      return { text: `Stopped filling the ${side(p[0])} bag at ${p[1]} PSI: 3 tries gained nothing (leak?)`, warn: true };
     case p[0].startsWith('DFILLCAP'):
       return { text: `Daily fill ${side(p[0])} hit the 30s cap (${p[1]} PSI) — possible leak or low tank`, warn: true };
     case p[0].startsWith('DFILL'):
