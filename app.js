@@ -225,13 +225,45 @@ function pairingHint(e) {
 }
 
 // -- AUTO-RECONNECT ON APP OPEN --
-// Uses getDevices() (persistent device permission) + direct gatt.connect()
-// attempts. watchAdvertisements() is not reliable on Android Chrome, so a
-// plain connect-with-retries is the compatible approach.
+// Uses getDevices() (persistent device permission), then listens for one
+// advertisement before gatt.connect().
+// Why the listen: every diagnostics report from 2026-09-02 to 10-06 read
+// savedDevices=1 standalone=true last="connect failed: Bluetooth Device is no
+// longer in range." Chrome remembered the board, but a device from getDevices()
+// is only connectable once Chrome's Bluetooth scan has seen it recently, and
+// nothing was scanning. watchAdvertisements() starts that scan. (It was dropped
+// on 2026-08-26 as "unreliable", but that was judged before the Chrome flag that
+// enables getDevices() was on, so it had never run with a saved device.)
 const withTimeout = (promise, ms) => Promise.race([
   promise,
   new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), ms))
 ]);
+
+// Listen up to `ms` for the board's advertisement. Resolves true when one is
+// heard, false on timeout or when the browser can't watch (then the caller
+// connects anyway, which is the old behaviour).
+let lastAdvert = 'not run';
+function waitForAdvert(device, ms) {
+  if (!device.watchAdvertisements) { lastAdvert = 'watch unsupported'; return Promise.resolve(false); }
+  return new Promise(resolve => {
+    const ac = new AbortController();
+    let done = false;
+    const finish = (heard, why) => {
+      if (done) return;
+      done = true;
+      lastAdvert = why;
+      clearTimeout(timer);
+      device.removeEventListener('advertisementreceived', onAdv);
+      try { ac.abort(); } catch(_) {}
+      resolve(heard);
+    };
+    const onAdv = (evt) => finish(true, `heard (rssi ${evt.rssi ?? '?'})`);
+    const timer = setTimeout(() => finish(false, `none in ${ms / 1000}s`), ms);
+    device.addEventListener('advertisementreceived', onAdv);
+    device.watchAdvertisements({ signal: ac.signal })
+      .catch(err => finish(false, `watch failed: ${err && err.message ? err.message : err}`));
+  });
+}
 
 let autoFailStreak = 0;
 let lastSavedDeviceCount = null;   // devices getDevices() returned on the last attempt
@@ -280,6 +312,11 @@ async function autoReconnect() {
     ui.status.innerText = 'Connecting to Air Bags...';
     ui.btnConnect.innerText = 'CONNECTING...';
     ui.btnConnect.classList.add('reconnecting');
+
+    // Let Chrome's scan see the board first (see the note at the top).
+    ui.status.innerText = 'Looking for Air Bags...';
+    await waitForAdvert(esp32, 10000);
+    ui.status.innerText = 'Connecting to Air Bags...';
 
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
@@ -1995,7 +2032,7 @@ function buildDiagnosticsReport() {
   try { stats = localStorage.getItem('lastStats'); } catch(_) {}
   lines.push(`Valve counters (lifetime): ${stats || 'not captured yet'}`);
   const standalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
-  lines.push(`AutoConnect: api=${!!(navigator.bluetooth && navigator.bluetooth.getDevices)} savedDevices=${lastSavedDeviceCount ?? '?'} standalone=${standalone} failStreak=${autoFailStreak} last="${lastAutoResult}"`);
+  lines.push(`AutoConnect: api=${!!(navigator.bluetooth && navigator.bluetooth.getDevices)} savedDevices=${lastSavedDeviceCount ?? '?'} standalone=${standalone} failStreak=${autoFailStreak} last="${lastAutoResult}" advert="${lastAdvert}"`);
   let info = null, infoAge = '';
   try {
     info = localStorage.getItem('lastInfo');
