@@ -80,9 +80,11 @@ the controller's 6-digit PIN; anything else is refused by the BLE stack.
   the oldest.
 - **Recovery:** `RESETSEC` + Enter on the USB serial console (115200) forgets
   the PIN and every bond and reboots into `SETUP`.
+- **Set the PIN over the cable (fw 2.5.1):** `SETPIN:<6 digits>` + Enter on the
+  same console sets or replaces the PIN and opens a 10-minute pairing window.
 - The security characteristic reads `SETUP`, `SETUP:CLOSED` (no PIN and the
   10-minute window is over: power-cycle), `PAIRING:<bonds>` or `LOCKED:<bonds>`.
-- Events: `PINSET`, `PAIROPEN`, `PAIRED`, `PAIRFAIL`, `RESETSEC`, `FWBADSIG`.
+- Events: `PINSET` (`PINSET:usb` from the cable), `PAIROPEN`, `PAIRED`, `PAIRFAIL`, `RESETSEC`, `FWBADSIG`.
 
 ## Drive modes (fw ≥ 2.1.0)
 

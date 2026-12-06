@@ -38,7 +38,7 @@
 #error "The pairing code reads NimBLE connection descriptors: build for the ESP32-S3 (NimBLE core)"
 #endif
 
-#define FW_VERSION "2.5.0"
+#define FW_VERSION "2.5.1"
 
 BLEServer* pServer = NULL;
 BLECharacteristic* pCharLeft = NULL;
@@ -236,6 +236,9 @@ const int TANK_SENSOR_PIN = 6;
 //   - PAIR:OPEN from an already-paired device opens a 3-min window.
 //   - RESETSEC typed on the USB serial console forgets the PIN and every bond
 //     (physical access = the recovery path).
+//   - fw 2.5.1: SETPIN:<6 digits> typed on the USB serial console sets (or
+//     replaces) the PIN and opens a 10-min pairing window, at any time. Same
+//     trust as RESETSEC: whoever holds the cable owns the board anyway.
 // The PIN lives only in this controller's NVS and in the house repo's
 // gitignored ESPHome secrets — never in this public repo or its binaries.
 uint32_t pairPin = 0;                 // 0 = not set (SETUP)
@@ -425,9 +428,14 @@ const char* resetReasonStr() {
 
 // Persist an OTA status message so it survives the reboot after an
 // update attempt; the app reads and clears it on next connect.
+// fw 2.5.1: true once pService->start() has run. notify() before that
+// dereferences a service pointer that is not set yet and crashes the board
+// (fw 2.5.0 crash-looped on every boot: publishSecurityStatus() in setup()).
+bool bleServiceStarted = false;
+
 void setOtaStatus(const String& msg, bool persist) {
   pCharOtaStatus->setValue(msg.c_str());
-  pCharOtaStatus->notify();
+  if (bleServiceStarted) pCharOtaStatus->notify();
   if (persist) {
     prefs.begin("airsus", false);
     prefs.putString("otamsg", msg);
@@ -451,7 +459,7 @@ void publishModeStatus(const String& s) {
   if (s == modeStatusValue) return;
   modeStatusValue = s;
   pCharMode->setValue(s.c_str());
-  pCharMode->notify();
+  if (bleServiceStarted) pCharMode->notify();
   Serial.println("Mode status: " + s);
 }
 
@@ -642,7 +650,7 @@ void publishSecurityStatus() {
   securityStatusValue = st;
   if (pCharSecurity) {
     pCharSecurity->setValue(st.c_str());
-    pCharSecurity->notify();
+    if (bleServiceStarted) pCharSecurity->notify();
   }
   Serial.println("Security: " + st);
 }
@@ -1329,9 +1337,10 @@ void setup() {
   pCharSecurity = pService->createCharacteristic(CHAR_SECURITY_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
   pCharSecurity->addDescriptor(new BLE2902());
   pCharSecurity->setCallbacks(new MySecurityCharCallbacks());
-  publishSecurityStatus();
+  publishSecurityStatus();  // sets the value only: nothing is notified before start()
 
   pService->start();
+  bleServiceStarted = true;
 
   BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
@@ -1370,8 +1379,19 @@ void serviceSecurity() {
       logEvent("RESETSEC");
       delay(300);
       ESP.restart();
+    } else if (cmd.startsWith("SETPIN:")) {
+      uint32_t pin;
+      if (!parsePin(cmd.substring(7), pin)) {
+        Serial.println("SETPIN: the PIN must be 6 digits and not start with 0.");
+      } else {
+        savePin(pin);
+        pairWindowUntil = millis() + SETUP_PAIR_WINDOW_MS;
+        applyPasskey();
+        logEvent("PINSET:usb");
+        Serial.println("SETPIN: PIN saved. Pairing is open for 10 minutes.");
+      }
     } else if (cmd.length() > 0) {
-      Serial.println("Serial commands: RESETSEC");
+      Serial.println("Serial commands: SETPIN:<6 digits>, RESETSEC");
     }
   }
 
