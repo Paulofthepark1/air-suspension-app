@@ -86,6 +86,19 @@ the controller's 6-digit PIN; anything else is refused by the BLE stack.
   10-minute window is over: power-cycle), `PAIRING:<bonds>` or `LOCKED:<bonds>`.
 - Events: `PINSET` (`PINSET:usb` from the cable), `PAIROPEN`, `PAIRED`, `PAIRFAIL`, `RESETSEC`, `FWBADSIG`.
 
+## App auto-connect
+
+On Android Chrome this needs `navigator.bluetooth.getDevices()`, which sits behind
+chrome://flags → *Use the new permissions backend for Web Bluetooth* (Enabled on
+Paul's phone since 2026-08-31). With it on, the app lists every board the phone was
+ever given (all named *Air Bags*), listens for their advertisements for up to 10 s
+(`watchAdvertisements`) and connects to the one it hears; if none is heard it tries
+each directly. A device Chrome has not seen in a recent scan fails with *"Bluetooth
+Device is no longer in range"*, which is what every auto-connect did before the
+listen step (app, 2026-12-06). A CONNECT tap always cancels an auto attempt. The
+diagnostics report's `AutoConnect:` line shows the saved count, the last result and
+`advert=` (what the listen heard).
+
 ## Drive modes (fw ≥ 2.1.0)
 
 - **TOW** — manual control: set left/right pressures with SET (original
@@ -98,8 +111,13 @@ the controller's 6-digit PIN; anything else is refused by the BLE stack.
   at 30s with a 45s cooldown so a burst line can't drain the tank. From
   fw 2.3.5 the pressure must stay out of band for 5s before a valve
   opens and the lines get 10s to settle after one closes — road-bump
-  transients no longer trigger the valves while driving. Status
-  is published on the mode characteristic (`D:<OK|FILL|DEFL|LOWTANK|LOWBAGS>:<target>`);
+  transients no longer trigger the valves while driving. From fw 2.5.2
+  a leak guard stops filling a side after 3 capped attempts in a row
+  that each gained less than 1 PSI (status `LEAK`, event `DLEAK<side>`);
+  that side fills again once its pressure rises 2 PSI above where it
+  stopped (`DLEAKCLR<side>`), on any `MODE:` / `DTGT:` command, or after
+  a reboot. Before it, a leaking bag was refilled every ~75 s forever.
+  Status is published on the mode characteristic (`D:<OK|FILL|DEFL|LOWTANK|LOWBAGS|LEAK>:<target>`);
   the app shows warnings and raises a system notification when the tank
   is too low to fill (compressor off) or bags drop under 5 PSI unfillable.
 
@@ -146,7 +164,7 @@ the house repo `Paulofthepark1/homeassistant`, `esphome/truck-led-display.yaml`)
   | 4 | layout version (`1`) |
   | 5, 6, 7 | left, right, tank PSI (0–150; `255` = no sensor) |
   | 8 | mode: `0` TOW, `1` DAILY |
-  | 9 | DAILY status: `0` OK, `1` FILL, `2` DEFL, `3` LOWTANK, `4` LOWBAGS (`0` in TOW) |
+  | 9 | DAILY status: `0` OK, `1` FILL, `2` DEFL, `3` LOWTANK, `4` LOWBAGS, `5` LEAK (fw ≥ 2.5.2) (`0` in TOW) |
   | 10 | DAILY target PSI |
   | 11 | flags: bit0 air-down running, bit1 TOW adjustment running, bit2 firmware transfer, bit3 a client is connected |
   | 12, 13 | TOW target left, right |
@@ -178,8 +196,8 @@ the house repo `Paulofthepark1/homeassistant`, `esphome/truck-led-display.yaml`)
 
 `/events.csv` records reboots (with `esp_reset_reason` — poweron / crash /
 brownout / watchdog), mode changes, every fill/deflate with duration and
-from→to PSI (daily and tow), capped fill attempts, LOWTANK/LOWBAGS
-warnings, and tank dumps. From fw 2.3.3 the clock survives software
+from→to PSI (daily and tow), capped fill attempts, LOWTANK/LOWBAGS/LEAK
+warnings, leak-guard stops and clears (`DLEAK`, `DLEAKCLR`), and tank dumps. From fw 2.3.3 the clock survives software
 reboots (firmware updates, crashes) via the ESP32's RTC, so logging
 continues with real timestamps immediately; only a power cut clears it.
 Events that occur before the clock is known are buffered and written with

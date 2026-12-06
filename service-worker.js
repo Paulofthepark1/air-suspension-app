@@ -1,4 +1,4 @@
-const CACHE_NAME = 'air-suspension-cache-v17';
+const CACHE_NAME = 'air-suspension-cache-v18';
 const APP_SHELL = [
   './',
   './index.html',
