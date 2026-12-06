@@ -30,6 +30,7 @@ let graphCharacteristic = null;
 let otaStatusCharacteristic = null;
 let fwDataCharacteristic = null;
 let isAutoReconnecting = false;
+let manualConnecting = false;      // CONNECT tapped: auto-connect stands aside
 let deviceFwVersion = null;   // null = legacy firmware without version characteristic
 let latestFwVersion = null;   // latest published firmware version, e.g. "2.1.0"
 let latestFwMeta = null;      // {version, size, md5} from version.json
@@ -89,14 +90,16 @@ const ui = {
 };
 
 // -- SHARED CONNECTION LOGIC --
-async function connectToDevice(device) {
+async function connectToDevice(device, linkTimeoutMs) {
   bleDevice = device;
   // remove-then-add so retry attempts don't stack duplicate listeners
   bleDevice.removeEventListener('gattserverdisconnected', onDisconnected);
   bleDevice.addEventListener('gattserverdisconnected', onDisconnected);
   
   ui.status.innerText = 'Connecting...';
-  const server = await bleDevice.gatt.connect();
+  const server = linkTimeoutMs
+    ? await withTimeout(bleDevice.gatt.connect(), linkTimeoutMs)
+    : await bleDevice.gatt.connect();
   
   ui.status.innerText = 'Getting Service...';
   const service = await server.getPrimaryService(SERVICE_UUID);
@@ -239,29 +242,41 @@ const withTimeout = (promise, ms) => Promise.race([
   new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), ms))
 ]);
 
-// Listen up to `ms` for the board's advertisement. Resolves true when one is
-// heard, false on timeout or when the browser can't watch (then the caller
-// connects anyway, which is the old behaviour).
+// Listen up to `ms` for an advertisement from any of `devices`. Resolves the
+// device heard first, or null on timeout. Every board is named "Air Bags", and
+// Chrome keeps every one this phone was ever given (the truck's, the spare),
+// so the app listens to all of them and connects to the one that is on the air.
 let lastAdvert = 'not run';
-function waitForAdvert(device, ms) {
-  if (!device.watchAdvertisements) { lastAdvert = 'watch unsupported'; return Promise.resolve(false); }
+let autoAbort = null;              // aborts the current listen (a CONNECT tap)
+function waitForAnyAdvert(devices, ms) {
+  const watchable = devices.filter(d => d.watchAdvertisements);
+  if (!watchable.length) { lastAdvert = 'watch unsupported'; return Promise.resolve(null); }
   return new Promise(resolve => {
     const ac = new AbortController();
+    autoAbort = ac;
     let done = false;
-    const finish = (heard, why) => {
+    const handlers = [];
+    const finish = (dev, why) => {
       if (done) return;
       done = true;
       lastAdvert = why;
       clearTimeout(timer);
-      device.removeEventListener('advertisementreceived', onAdv);
+      handlers.forEach(([d, h]) => d.removeEventListener('advertisementreceived', h));
       try { ac.abort(); } catch(_) {}
-      resolve(heard);
+      if (autoAbort === ac) autoAbort = null;
+      resolve(dev);
     };
-    const onAdv = (evt) => finish(true, `heard (rssi ${evt.rssi ?? '?'})`);
-    const timer = setTimeout(() => finish(false, `none in ${ms / 1000}s`), ms);
-    device.addEventListener('advertisementreceived', onAdv);
-    device.watchAdvertisements({ signal: ac.signal })
-      .catch(err => finish(false, `watch failed: ${err && err.message ? err.message : err}`));
+    const timer = setTimeout(() => finish(null, `none of ${watchable.length} heard in ${ms / 1000}s`), ms);
+    ac.signal.addEventListener('abort', () => finish(null, 'cancelled'));
+    let failed = 0;
+    watchable.forEach(d => {
+      const h = (evt) => finish(d, `heard ${d.id.slice(0, 6)} (rssi ${evt.rssi ?? '?'}) of ${watchable.length}`);
+      handlers.push([d, h]);
+      d.addEventListener('advertisementreceived', h);
+      d.watchAdvertisements({ signal: ac.signal }).catch(err => {
+        if (++failed === watchable.length) finish(null, `watch failed: ${err && err.message ? err.message : err}`);
+      });
+    });
   });
 }
 
@@ -293,52 +308,52 @@ async function autoReconnect() {
     ui.connectHint.style.display = 'block';
     return;
   }
-  if (isAutoReconnecting || (bleDevice && bleDevice.gatt.connected)) return;
+  if (manualConnecting || isAutoReconnecting || (bleDevice && bleDevice.gatt.connected)) return;
 
+  isAutoReconnecting = true;
   try {
     const devices = await navigator.bluetooth.getDevices();
     lastSavedDeviceCount = devices.length;
-    const esp32 = devices.find(d => d.name && d.name === 'Air Bags');
-    if (!esp32) {
-      console.log('No previously paired ESP32 found.');
+    const boards = devices.filter(d => d.name === 'Air Bags');
+    if (!boards.length) {
       lastAutoResult = 'no saved device';
       ui.status.innerText = 'Tap CONNECT to pair';
       showConnectHint(true); // permission not persisting — the auto-connect blocker
       return;
     }
 
-    console.log('Found previously paired device:', esp32.name);
-    isAutoReconnecting = true;
-    ui.status.innerText = 'Connecting to Air Bags...';
-    ui.btnConnect.innerText = 'CONNECTING...';
-    ui.btnConnect.classList.add('reconnecting');
-
-    // Let Chrome's scan see the board first (see the note at the top).
     ui.status.innerText = 'Looking for Air Bags...';
-    await waitForAdvert(esp32, 10000);
-    ui.status.innerText = 'Connecting to Air Bags...';
-
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    const heard = await waitForAnyAdvert(boards, 10000);
+    if (manualConnecting) { lastAutoResult = 'cancelled by CONNECT'; return; }
+    // Nothing heard: try each saved board directly (the pre-listen behaviour).
+    const order = heard ? [heard] : boards;
+    for (const board of order) {
+      if (manualConnecting) { lastAutoResult = 'cancelled by CONNECT'; return; }
+      ui.status.innerText = 'Connecting to Air Bags...';
+      ui.btnConnect.innerText = 'CONNECTING...';
+      ui.btnConnect.classList.add('reconnecting');
       try {
-        await withTimeout(connectToDevice(esp32), 8000);
-        isAutoReconnecting = false;
+        await connectToDevice(board, 8000);
         lastAutoResult = 'connected';
+        autoFailStreak = 0;
         return; // onConnected() has taken over the UI
       } catch (err) {
-        console.warn(`Auto-connect attempt ${attempt} failed:`, err);
+        console.warn('Auto-connect failed:', err);
         lastAutoResult = `connect failed: ${err && err.message ? err.message : err}`;
-        try { esp32.gatt.disconnect(); } catch(_) {}
-        if (attempt < 2) await new Promise(r => setTimeout(r, 1500));
+        try { board.gatt.disconnect(); } catch(_) {}
       }
     }
+    autoFailStreak++;
   } catch (err) {
     console.warn('Auto-reconnect error:', err);
+    lastAutoResult = `error: ${err && err.message ? err.message : err}`;
+  } finally {
+    isAutoReconnecting = false;
   }
-  isAutoReconnecting = false;
+  if (bleDevice && bleDevice.gatt.connected) return;
   // The retry timer below keeps searching — walking into range is enough
-  autoFailStreak++;
   showConnectHint(false);
-  ui.status.innerText = 'Searching for Air Bags...';
+  ui.status.innerText = 'Searching for Air Bags... (tap CONNECT to pick it)';
   ui.btnConnect.innerText = 'CONNECT';
   ui.btnConnect.classList.remove('reconnecting');
 }
@@ -352,21 +367,22 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 setInterval(() => {
-  if (!document.hidden && !isAutoReconnecting && (!bleDevice || !bleDevice.gatt.connected)) {
+  if (!document.hidden && !isAutoReconnecting && !manualConnecting && (!bleDevice || !bleDevice.gatt.connected)) {
     autoReconnect();
   }
 }, 15000);
 
 // -- MANUAL BLUETOOTH CONNECTION --
 ui.btnConnect.addEventListener('click', async () => {
-  // Don't interfere if auto-reconnect is in progress
-  if (isAutoReconnecting) return;
+  // A tap always wins: stop any auto attempt and open the picker.
+  if (autoAbort) { try { autoAbort.abort(); } catch(_) {} }
 
   if (bleDevice && bleDevice.gatt.connected) {
     bleDevice.gatt.disconnect();
     return;
   }
   
+  manualConnecting = true;
   try {
     ui.status.innerText = 'Requesting Bluetooth Device...';
     const device = await navigator.bluetooth.requestDevice({
@@ -378,6 +394,8 @@ ui.btnConnect.addEventListener('click', async () => {
   } catch (error) {
     console.warn(error);
     ui.status.innerText = 'Connection Failed: ' + error.message;
+  } finally {
+    manualConnecting = false;
   }
 });
 
