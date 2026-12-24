@@ -3,8 +3,15 @@
 ESP32 air-bag controller firmware (`ESP32_Air_Suspension.ino`) and its phone app
 (`index.html`, `app.js`, `style.css`). Hardware and pin plan: [Hardware_Specs.md](Hardware_Specs.md).
 
-The fuller working agreement with Paul lives in his private house repo's `CLAUDE.md`. The one
-rule restated here applies to every agent that talks to him from this repo.
+The fuller working agreement with Paul lives in his private house repo's `CLAUDE.md`. The two
+rules restated here apply to every agent that talks to him from this repo.
+
+## Found something broken? Fix it in the same turn (house rule, Wed 2026-12-23)
+
+An obvious bug met while doing other work is the agent's to fix and test without being asked, and one
+line tells Paul; look for the same mistake elsewhere too. If the fix is a real choice, costs money,
+deletes data or takes something away, or changes how the air bags fill or dump, ask right then with a
+multiple-choice question. Never end on "not fixed" or "say so if you want it".
 
 ## How every chat reply to Paul looks (house rule, Sun 2026-12-06)
 
