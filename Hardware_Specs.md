@@ -5,14 +5,17 @@ This document serves as the master reference for the hardware, wiring, and pinou
 ## 1. ESP32-S3 Pin Assignments (Air Suspension & Relay Control)
 Using an AYWHP ESP32-S3 DevKitC Module. 
 **Safe GPIOs Used:**
-- `GPIO 38`: Tank Dump Solenoid
-- `GPIO 39`: Right Air Out Solenoid
-- `GPIO 40`: Right Air In Solenoid
-- `GPIO 41`: Left Air Out Solenoid
-- `GPIO 42`: Left Air In Solenoid (or LED JD1912 Relay Coil)
+- `GPIO 39`: Tank Dump Solenoid
+- `GPIO 40`: Right (passenger) Air Out Solenoid
+- `GPIO 41`: Right (passenger) Air In Solenoid
+- `GPIO 42`: Left (driver) Air Out Solenoid
+- `GPIO 2`: Left (driver) Air In Solenoid
+
+These match `ESP32_Air_Suspension.ino` (unchanged since 2026-05-06); the firmware is the source of truth.
+`GPIO 38` is not used.
 
 **Other Safe GPIOs Available:**
-- Right Header: `GPIO 1`, `GPIO 2`
+- Right Header: `GPIO 1`, `GPIO 38`
 - Left Header: `GPIO 4`, `GPIO 5`, `GPIO 6`, `GPIO 7`
 
 **DANGEROUS PINS (Do Not Use):**
