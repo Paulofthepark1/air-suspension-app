@@ -40,6 +40,29 @@ The Dig-Uno v3.1 handles the addressable LEDs and related triggers.
 - **A0 (Analog Pin):** Input-only (good for photoresistors or temperature sensors).
 - **Button Pin (BTN):** Tied to GPIO 0 (ready for physical switch input).
 
+## 3a. Output Terminal Strip (new perfboard, in the truck since Sun 2026-12-27)
+The ESP32-S3 was moved to a new perfboard on Sun 2026-12-27. Six MOSFETs sit in a row under the
+S3's right header; the six output screws run along the board edge below them. Count the screws
+from the **USB-port end** of the S3 (screw 1) to the **antenna end** (screw 6).
+
+| Screw | Wire | Job | GPIO | How sure |
+|---|---|---|---|---|
+| 1 | none for the air bags | LED relay switch, gate fed from the Dig-Uno's Q1, not the S3 | none | owner's word, not traced |
+| 2 | none seen in the photos | Tank dump | 39 | inferred from the row order |
+| 3 | orange | **Passenger (right) air out / release** | 40 | **confirmed 2026-12-27** |
+| 4 | blue | Passenger (right) air in / fill | 41 | inferred, and the side works |
+| 5 | orange | Driver (left) air out / release | 42 | inferred, and the side works |
+| 6 | blue | Driver (left) air in / fill | 2 | inferred, and the side works |
+
+Rule of thumb: **orange = release, blue = fill**, passenger pair first.
+
+**Fault found that day:** the passenger side would not release. The board and wire were fine; the
+**passenger release solenoid itself had failed** and a replacement fixed it.
+
+**Meter test for any valve (DC volts, key on):** black probe on board ground, red on the valve's
+screw. About 12 V at rest; about 0 V while the app holds that valve. Drops but no air moves: the
+wire, connector or solenoid. Stays at 12 V: the board or the pin.
+
 ## 3. Solid-State MOSFET Wiring Guide (12V Solenoids)
 The air suspension valves are low-side switched using an **IRLZ44N Logic-Level N-Channel MOSFET**.
 
